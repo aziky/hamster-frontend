@@ -96,8 +96,6 @@ const BoardingSchedule = () => {
     try {
       // Get current booking data
       const currentBookingData = bookings.find(b => b.bookingId === originalBookingId);
-      if (currentBookingData) {
-      }
       
       // Load all cage types first
       await loadAllCageTypes();

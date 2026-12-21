@@ -1,13 +1,11 @@
-version: "3.8"
-
 services:
   hamster_frontend:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        VITE_BACKEND_BASE_URL: ${VITE_BACKEND_BASE_URL:-http://localhost:30090}
     container_name: hamster_frontend
-    env_file:
-      - .env
     ports:
       - "5173:80"
     restart: always
