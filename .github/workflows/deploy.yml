@@ -1,38 +1,279 @@
-name: Deploy Hamster Frontend
+name: CD - Continuous Deployment (GHCR -> WSL Debian K8s)
 
 on:
   push:
     branches:
-      - prod   # Tự động chạy khi có code mới được push lên nhánh prod
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: cd-frontend-main-wsl-debian
+  cancel-in-progress: false
 
 jobs:
-  deploy:
-    runs-on: ubuntu-latest   # Môi trường chạy workflow (không liên quan Debian của bạn)
+  # =========================================================
+  # JOB 1: BUILD IN GITHUB CLOUD & PUSH TO GHCR
+  # =========================================================
+  build-and-push-ghcr:
+    name: CD (Cloud) - Build & Push Frontend Image to GHCR
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    outputs:
+      image_tag: ${{ steps.meta.outputs.image_tag }}
+      frontend_image: ${{ steps.meta.outputs.frontend_image }}
+
+    defaults:
+      run:
+        shell: bash
 
     steps:
-      # 1️⃣ Checkout source code từ repository
-      - name: Checkout repository
+      # =====================================================
+      # 1. CHECKOUT MERGED CODE
+      # =====================================================
+
+      - name: 1. Checkout merged main code
         uses: actions/checkout@v4
 
-      # 2️⃣ Deploy lên EC2 qua SSH
-      - name: Deploy to AWS EC2
-        uses: appleboy/ssh-action@v1.2.0
+      # =====================================================
+      # 2. BUILD DOCKER IMAGE & PUSH TO GHCR
+      # =====================================================
+
+      - name: 2.1 Compute lowercase GHCR image tags
+        id: meta
+        env:
+          CONFIGURED_BACKEND_URL: ${{ vars.VITE_BACKEND_BASE_URL }}
+        run: |
+          set -euo pipefail
+          OWNER_LC="${GITHUB_REPOSITORY_OWNER,,}"
+          IMAGE_TAG="$(git rev-parse --short HEAD)"
+          FRONTEND_REPO="ghcr.io/${OWNER_LC}/hamster-frontend"
+          BACKEND_URL="${CONFIGURED_BACKEND_URL:-http://localhost:30090}"
+
+          {
+            echo "image_tag=${IMAGE_TAG}"
+            echo "frontend_repo=${FRONTEND_REPO}"
+            echo "frontend_image=${FRONTEND_REPO}:${IMAGE_TAG}"
+            echo "backend_url=${BACKEND_URL}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Frontend GHCR image   : ${FRONTEND_REPO}:${IMAGE_TAG}"
+          echo "VITE_BACKEND_BASE_URL : ${BACKEND_URL}"
+
+      - name: 2.2 Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: 2.3 Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v3
         with:
-          host: 13.229.102.172
-          username: hoangpham
-          key: ${{ secrets.EC2_SSH_KEY }}
-          port: 22
-          script: |
-            echo "✅ Connected to EC2"
-            
-            echo "🧹 Cleaning old Docker images..."
-            docker system prune -af
-            
-            cd /home/hoangpham/hamster-frontend || exit 1
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
-            echo "🔄 Pulling latest code..."
-            git pull
+      - name: 2.4 Build & push hamster-frontend image to GHCR
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          build-args: |
+            VITE_BACKEND_BASE_URL=${{ steps.meta.outputs.backend_url }}
+          tags: |
+            ${{ steps.meta.outputs.frontend_repo }}:${{ steps.meta.outputs.image_tag }}
+            ${{ steps.meta.outputs.frontend_repo }}:latest
+          cache-from: type=gha,scope=frontend
+          cache-to: type=gha,scope=frontend,mode=max
 
-            echo "🚧 Building Docker container..."
-            docker compose build --no-cache
-            docker compose up -d
+  # =========================================================
+  # JOB 2: PULL FROM GHCR & DEPLOY TO LOCAL WSL DEBIAN K8S
+  # =========================================================
+  deploy-to-k8s:
+    name: CD (WSL Debian) - Deploy Frontend to Kubernetes
+    needs: build-and-push-ghcr
+    runs-on: [self-hosted, linux, x64, wsl-debian]
+    permissions:
+      contents: read
+      packages: read
+
+    env:
+      IMAGE_TAG: ${{ needs.build-and-push-ghcr.outputs.image_tag }}
+      FRONTEND_IMAGE: ${{ needs.build-and-push-ghcr.outputs.frontend_image }}
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      # =====================================================
+      # 1. CHECKOUT MERGED CODE & VALIDATE ENVIRONMENT
+      # =====================================================
+
+      - name: 1.1 Checkout merged main code
+        uses: actions/checkout@v4
+
+      - name: 1.2 Validate local tooling & load environment configuration
+        run: |
+          set -euo pipefail
+
+          echo "$HOME/.local/bin:/usr/local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
+
+          for cmd in docker kubectl curl; do
+            if ! command -v "$cmd" >/dev/null 2>&1; then
+              echo "::error::Required tool '$cmd' is not installed in WSL Debian."
+              exit 1
+            fi
+          done
+
+          if ! kubectl config current-context >/dev/null 2>&1; then
+            echo "::error::No active Kubernetes context found."
+            exit 1
+          fi
+
+          for candidate in "${HOME}/hamster-frontend/.env" "${HOME}/hamster-backend/.env" ".env"; do
+            if [[ -f "${candidate}" ]]; then
+              echo "Loading environment overrides from ${candidate}"
+              set -a
+              # shellcheck disable=SC1090
+              source "${candidate}"
+              set +a
+              break
+            fi
+          done
+
+          KUBE_CTX="$(kubectl config current-context)"
+          NODE_PORT="${FRONTEND_NODEPORT:-30173}"
+
+          {
+            echo "DEPLOY_NAMESPACE=${K8S_NAMESPACE:-hamster-lab}"
+            echo "DEPLOY_KUBE_CONTEXT=${KUBE_CTX}"
+            echo "FRONTEND_NODEPORT=${NODE_PORT}"
+          } >> "$GITHUB_ENV"
+
+          echo "Target context   : ${KUBE_CTX}"
+          echo "Target namespace : ${K8S_NAMESPACE:-hamster-lab}"
+          echo "Frontend image   : ${FRONTEND_IMAGE}"
+          echo "Frontend NodePort: ${NODE_PORT}"
+
+      # =====================================================
+      # 2. PULL PRE-BUILT IMAGE FROM GHCR
+      # =====================================================
+
+      - name: 2. Pull pre-built frontend image from GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USER: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+
+          echo "${GHCR_TOKEN}" | docker login ghcr.io -u "${GHCR_USER}" --password-stdin
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+
+          echo "Pulling ${FRONTEND_IMAGE}..."
+          docker pull "${FRONTEND_IMAGE}"
+
+          if command -v k3d >/dev/null 2>&1 && [[ "${DEPLOY_KUBE_CONTEXT}" == k3d-* ]]; then
+            CLUSTER_NAME="${DEPLOY_KUBE_CONTEXT#k3d-}"
+            echo "Importing GHCR image into k3d cluster '${CLUSTER_NAME}'..."
+            k3d image import "${FRONTEND_IMAGE}" -c "${CLUSTER_NAME}"
+
+            LB_CONTAINER="k3d-${CLUSTER_NAME}-serverlb"
+            if docker ps --format '{{.Names}}' | grep -qx "${LB_CONTAINER}"; then
+              if ! docker port "${LB_CONTAINER}" | grep -q ":${FRONTEND_NODEPORT}->"; then
+                echo "Exposing NodePort ${FRONTEND_NODEPORT} on k3d loadbalancer '${LB_CONTAINER}'..."
+                k3d cluster edit "${CLUSTER_NAME}" --port-add "${FRONTEND_NODEPORT}:${FRONTEND_NODEPORT}@loadbalancer" || \
+                  echo "::warning::Could not auto-add port ${FRONTEND_NODEPORT} to k3d loadbalancer."
+              fi
+            fi
+          fi
+
+      # =====================================================
+      # 3. DEPLOY TO KUBERNETES
+      # =====================================================
+
+      - name: 3. Apply Kubernetes manifests & update deployment image
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USER: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+
+          kubectl cluster-info
+
+          # Ensure shared namespace exists without conflicting with hamster-backend Terraform state
+          if ! kubectl get namespace "${DEPLOY_NAMESPACE}" >/dev/null 2>&1; then
+            kubectl create namespace "${DEPLOY_NAMESPACE}"
+          fi
+
+          # Create/update repo-scoped GHCR pull secret for hamster-frontend
+          kubectl create secret docker-registry hamster-frontend-ghcr-secret \
+            --docker-server=ghcr.io \
+            --docker-username="${GHCR_USER}" \
+            --docker-password="${GHCR_TOKEN}" \
+            -n "${DEPLOY_NAMESPACE}" \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+          # Apply Service and Deployment manifests into target namespace
+          kubectl apply -n "${DEPLOY_NAMESPACE}" -f infrastructure/kubernetes/frontend-deployment.yaml
+          kubectl apply -n "${DEPLOY_NAMESPACE}" -f infrastructure/kubernetes/frontend-service.yaml
+
+          # Synchronize Deployment with newly built GHCR image tag
+          kubectl set image deployment/hamster-frontend \
+            hamster-frontend="${FRONTEND_IMAGE}" \
+            -n "${DEPLOY_NAMESPACE}"
+
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            echo "Manual workflow_dispatch triggered; restarting deployment..."
+            kubectl rollout restart deployment/hamster-frontend -n "${DEPLOY_NAMESPACE}"
+          fi
+
+      # =====================================================
+      # 4. VERIFY ROLLOUT, HEALTH & CLEANUP
+      # =====================================================
+
+      - name: 4.1 Verify Kubernetes rollout status
+        run: |
+          set -euo pipefail
+
+          kubectl rollout status deployment/hamster-frontend -n "${DEPLOY_NAMESPACE}" --timeout=120s
+
+          echo "=== Deployed Frontend Kubernetes Resources ==="
+          kubectl get pods,svc -l app=hamster-frontend -n "${DEPLOY_NAMESPACE}"
+
+      - name: 4.2 Verify frontend health endpoint
+        run: |
+          set -euo pipefail
+
+          FRONTEND_HEALTH_URL="http://localhost:${FRONTEND_NODEPORT}/healthz"
+          echo "Checking frontend readiness at ${FRONTEND_HEALTH_URL}..."
+
+          FRONTEND_OK=false
+          for i in $(seq 1 20); do
+            if curl -sf "${FRONTEND_HEALTH_URL}" >/dev/null; then
+              echo "::notice::Frontend health check passed (http://localhost:${FRONTEND_NODEPORT})."
+              FRONTEND_OK=true
+              break
+            fi
+            echo "Waiting for frontend endpoint (${i}/20)..."
+            sleep 3
+          done
+
+          if [[ "${FRONTEND_OK}" != "true" ]]; then
+            echo "::error::Frontend health check timed out at ${FRONTEND_HEALTH_URL}."
+            exit 1
+          fi
+
+      - name: 4.3 Prune old local Docker images
+        if: always()
+        run: |
+          set -euo pipefail
+          OWNER_LC="${GITHUB_REPOSITORY_OWNER,,}"
+
+          docker images --format '{{.Repository}}:{{.Tag}}' \
+            | grep -E "^(ghcr\.io/${OWNER_LC}/)?hamster-frontend:" \
+            | grep -vE ":${IMAGE_TAG}$" \
+            | xargs -r docker rmi -f 2>/dev/null || true
+
+          docker image prune -f >/dev/null 2>&1 || true
